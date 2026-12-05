@@ -1,0 +1,34 @@
+idf_component_register(
+    SRCS
+        "main.cpp"
+        "app_config.cpp"
+        "lcd_init.cpp"
+        "wifi_manager.cpp"
+        "audio_manager.cpp"
+        "gemini_text.cpp"
+        "gemini_live.cpp"
+        "ui_app.cpp"
+    INCLUDE_DIRS
+        "."
+    REQUIRES
+        m5_tab5_component
+        m5_tab5_keyboard_component
+        espressif__esp_codec_dev
+        espressif__esp_websocket_client
+        espressif__esp_hosted
+        espressif__esp_wifi_remote
+        nvs_flash
+        esp_partition
+        esp_wifi
+        esp_netif
+        esp_event
+        esp_http_client
+        esp-tls
+        mbedtls
+        json
+        esp_driver_i2s
+        esp_driver_i2c
+        esp_driver_gpio
+        esp_timer
+        lwip
+)

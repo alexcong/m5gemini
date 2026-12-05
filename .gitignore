@@ -1,0 +1,10 @@
+build/
+managed_components/
+sdkconfig
+sdkconfig.old
+dependencies.lock
+nvs_secrets.csv
+nvs_secrets.bin
+cjk_font.bin
+main/local_secrets.h
+*.secret
