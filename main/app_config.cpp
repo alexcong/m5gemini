@@ -58,6 +58,9 @@ esp_err_t app_config_init(void)
         load_str(h, "wifi_pass", s_cfg.wifi_pass, sizeof(s_cfg.wifi_pass));
         load_str(h, "api_key", s_cfg.api_key, sizeof(s_cfg.api_key));
         load_str(h, "voice_name", s_cfg.voice_name, sizeof(s_cfg.voice_name));
+        if (s_cfg.voice_name[0] == '\0') {
+            strncpy(s_cfg.voice_name, "Puck", sizeof(s_cfg.voice_name) - 1);
+        }
         load_str(h, "think_lvl", s_cfg.thinking_level, sizeof(s_cfg.thinking_level));
         load_str(h, "sys_inst", s_cfg.system_instruction, sizeof(s_cfg.system_instruction));
 
@@ -94,6 +97,10 @@ esp_err_t app_config_save(const app_config_t* cfg)
     if (s_mutex) xSemaphoreTake(s_mutex, portMAX_DELAY);
 
     app_config_t next = *cfg;
+    if (next.voice_name[0] == '\0') {
+        strncpy(next.voice_name, "Puck", sizeof(next.voice_name) - 1);
+        next.voice_name[sizeof(next.voice_name) - 1] = '\0';
+    }
     if (next.volume > 100) next.volume = 100;
     if (next.brightness < 15) next.brightness = 15;
     if (next.brightness > 100) next.brightness = 100;

@@ -128,9 +128,6 @@ static constexpr uint32_t COL_RED         = 0xEF4444;
 static constexpr uint32_t COL_USER_BUBBLE = 0x1D3557;
 static constexpr uint32_t COL_AI_BUBBLE   = 0x161E2E;
 
-static const char* kVoices[] = {"Puck", "Charon", "Kore", "Fenrir", "Aoede"};
-static constexpr size_t kVoiceCount = sizeof(kVoices) / sizeof(kVoices[0]);
-
 static const char* kThinkLevels[] = {"low", "medium", "high"};
 static constexpr size_t kThinkCount = sizeof(kThinkLevels) / sizeof(kThinkLevels[0]);
 
@@ -250,6 +247,7 @@ static lv_obj_t* s_live_active_user_lbl = nullptr;
 static lv_obj_t* s_live_active_model_lbl = nullptr;
 static std::string s_live_user_buf;
 static std::string s_live_model_buf;
+static std::string s_live_last_error;
 
 // Text Chat widgets
 static lv_obj_t* s_lbl_text_model = nullptr;
@@ -274,13 +272,12 @@ static lv_obj_t* s_set_ssid_ta = nullptr;
 static lv_obj_t* s_set_pass_ta = nullptr;
 static lv_obj_t* s_set_key_ta = nullptr;
 static lv_obj_t* s_set_sysinst_ta = nullptr;
+static lv_obj_t* s_set_voice_ta = nullptr;
 static lv_obj_t* s_set_focused_ta = nullptr;
 static lv_obj_t* s_set_wifi_list = nullptr;
 static lv_obj_t* s_set_btn_scan = nullptr;
 static lv_obj_t* s_set_lbl_scan = nullptr;
-static lv_obj_t* s_set_voice_btns[kVoiceCount] = {};
 static lv_obj_t* s_set_think_btns[kThinkCount] = {};
-static uint16_t s_set_voice_idx = 0;
 static uint16_t s_set_think_idx = 1;
 static lv_obj_t* s_set_sl_vol = nullptr;
 static lv_obj_t* s_set_lbl_vol_val = nullptr;
@@ -645,15 +642,24 @@ static void update_live_controls(void)
                 lv_label_set_text(s_lbl_live_state, "Gemini Speaking");
                 lv_obj_set_style_text_color(s_lbl_live_state, lv_color_hex(COL_VIOLET), 0);
                 break;
-            case GEMINI_LIVE_STATE_ERROR:
-                lv_label_set_text(s_lbl_live_state, "Connection Error");
+            case GEMINI_LIVE_STATE_ERROR: {
+                const char* err_title = "Connection Error";
+                if (!s_live_last_error.empty()) {
+                    if (strcasestr(s_live_last_error.c_str(), "voice") != nullptr) {
+                        err_title = "Voice Error";
+                    } else if (strcasestr(s_live_last_error.c_str(), "setup") != nullptr) {
+                        err_title = "Live Setup Error";
+                    }
+                }
+                lv_label_set_text(s_lbl_live_state, err_title);
                 lv_obj_set_style_text_color(s_lbl_live_state, lv_color_hex(COL_RED), 0);
                 break;
+            }
         }
     }
 
     if (s_lbl_live_sub) {
-        char sub[96];
+        char sub[128];
         snprintf(sub, sizeof(sub), "Voice: %s  |  %s",
                  s_cfg.voice_name,
                  audio_manager_headphones_connected() ? "Headphones" : "Speaker + Dual Mic");
@@ -890,7 +896,7 @@ static void switch_mode(app_mode_t mode)
 
 static void trigger_live_toggle(void)
 {
-    if (gemini_live_is_running()) {
+    if (gemini_live_is_running() || gemini_live_get_state() == GEMINI_LIVE_STATE_CONNECTING) {
         xTaskCreatePinnedToCore(live_stop_worker, "live_stop", 4096, nullptr, 5, nullptr, 0);
         return;
     }
@@ -1029,7 +1035,7 @@ static void clear_current_chat(void)
 
 static void set_settings_focus(lv_obj_t* ta)
 {
-    lv_obj_t* all[4] = {s_set_ssid_ta, s_set_pass_ta, s_set_key_ta, s_set_sysinst_ta};
+    lv_obj_t* all[5] = {s_set_ssid_ta, s_set_pass_ta, s_set_key_ta, s_set_sysinst_ta, s_set_voice_ta};
     for (auto* obj : all) {
         if (!obj) continue;
         if (obj == ta) {
@@ -1045,11 +1051,6 @@ static void set_settings_focus(lv_obj_t* ta)
 
 static void update_settings_pills(void)
 {
-    for (size_t i = 0; i < kVoiceCount; ++i) {
-        if (!s_set_voice_btns[i]) continue;
-        bool active = (i == s_set_voice_idx);
-        style_pill_btn(s_set_voice_btns[i], active ? COL_VIOLET : COL_SURFACE_ALT, active ? COL_VIOLET : COL_BORDER);
-    }
     for (size_t i = 0; i < kThinkCount; ++i) {
         if (!s_set_think_btns[i]) continue;
         bool active = (i == s_set_think_idx);
@@ -1066,11 +1067,7 @@ static void open_settings(bool open)
         lv_textarea_set_text(s_set_pass_ta, s_cfg.wifi_pass);
         lv_textarea_set_text(s_set_key_ta, s_cfg.api_key);
         lv_textarea_set_text(s_set_sysinst_ta, s_cfg.system_instruction);
-
-        s_set_voice_idx = 0;
-        for (size_t i = 0; i < kVoiceCount; ++i) {
-            if (strcasecmp(s_cfg.voice_name, kVoices[i]) == 0) s_set_voice_idx = static_cast<uint16_t>(i);
-        }
+        lv_textarea_set_text(s_set_voice_ta, s_cfg.voice_name);
 
         s_set_think_idx = 1;
         for (size_t i = 0; i < kThinkCount; ++i) {
@@ -1126,8 +1123,19 @@ static void save_settings_from_modal(bool connect_if_disconnected)
     copy_utf8_safe(s_cfg.system_instruction, sizeof(s_cfg.system_instruction),
                    lv_textarea_get_text(s_set_sysinst_ta));
 
-    if (s_set_voice_idx < kVoiceCount) {
-        strncpy(s_cfg.voice_name, kVoices[s_set_voice_idx], sizeof(s_cfg.voice_name) - 1);
+    {
+        std::string voice_raw = lv_textarea_get_text(s_set_voice_ta);
+        size_t start = voice_raw.find_first_not_of(" \t\r\n");
+        std::string voice_trimmed;
+        if (start != std::string::npos) {
+            size_t end = voice_raw.find_last_not_of(" \t\r\n");
+            voice_trimmed = voice_raw.substr(start, end - start + 1);
+        }
+        if (voice_trimmed.empty()) {
+            voice_trimmed = "Puck";
+        }
+        copy_utf8_safe(s_cfg.voice_name, sizeof(s_cfg.voice_name), voice_trimmed.c_str());
+        lv_textarea_set_text(s_set_voice_ta, s_cfg.voice_name);
     }
 
     if (s_set_think_idx < kThinkCount) {
@@ -1275,6 +1283,7 @@ static void handle_kb_key(const std::string& key, uint8_t mod)
             if (s_set_focused_ta == s_set_ssid_ta) set_settings_focus(s_set_pass_ta);
             else if (s_set_focused_ta == s_set_pass_ta) set_settings_focus(s_set_key_ta);
             else if (s_set_focused_ta == s_set_key_ta) set_settings_focus(s_set_sysinst_ta);
+            else if (s_set_focused_ta == s_set_sysinst_ta) set_settings_focus(s_set_voice_ta);
             else set_settings_focus(s_set_ssid_ta);
             return;
         }
@@ -1552,6 +1561,9 @@ static void ui_tick_cb(lv_timer_t* timer)
                 break;
 
             case UiEvtKind::LIVE_STATE:
+                if (ev.int_val != static_cast<int>(GEMINI_LIVE_STATE_ERROR)) {
+                    s_live_last_error.clear();
+                }
                 update_live_controls();
                 break;
 
@@ -1610,6 +1622,7 @@ static void ui_tick_cb(lv_timer_t* timer)
                 s_live_active_model_lbl = nullptr;
                 s_live_user_buf.clear();
                 s_live_model_buf.clear();
+                s_live_last_error = ev.text;
                 add_system_notice(s_live_transcript, ev.text.c_str(), COL_RED);
                 update_live_controls();
                 break;
@@ -2310,26 +2323,15 @@ static void build_settings_modal(lv_obj_t* scr)
     lv_textarea_set_max_length(s_set_sysinst_ta, 500);
     lv_obj_add_event_cb(s_set_sysinst_ta, [](lv_event_t*) { set_settings_focus(s_set_sysinst_ta); }, LV_EVENT_CLICKED, nullptr);
 
-    // Gemini 4 Live Voice selector (1-tap pill row)
+    // Gemini 4 Live Voice name input
     lv_obj_t* lv_v = lv_label_create(col_r);
     lv_label_set_text(lv_v, "Gemini 4 Live Voice");
     lv_obj_set_style_text_font(lv_v, &lv_font_montserrat_16, 0);
     lv_obj_set_style_text_color(lv_v, lv_color_hex(COL_TEXT_DIM), 0);
 
-    lv_obj_t* voice_row = lv_obj_create(col_r);
-    lv_obj_remove_style_all(voice_row);
-    lv_obj_set_size(voice_row, 530, 40);
-    lv_obj_set_flex_flow(voice_row, LV_FLEX_FLOW_ROW);
-    lv_obj_set_style_pad_column(voice_row, 7, 0);
-    lv_obj_remove_flag(voice_row, LV_OBJ_FLAG_SCROLLABLE);
-
-    for (size_t i = 0; i < kVoiceCount; ++i) {
-        s_set_voice_btns[i] = make_btn(voice_row, kVoices[i], 100, 38, COL_SURFACE_ALT, COL_BORDER, &lv_font_montserrat_16);
-        lv_obj_add_event_cb(s_set_voice_btns[i], [](lv_event_t* e) {
-            s_set_voice_idx = static_cast<uint16_t>(reinterpret_cast<uintptr_t>(lv_event_get_user_data(e)));
-            update_settings_pills();
-        }, LV_EVENT_CLICKED, reinterpret_cast<void*>(static_cast<uintptr_t>(i)));
-    }
+    s_set_voice_ta = make_textarea(col_r, "Voice name (e.g. Puck, Cleo, Kore...)", 530, 44, true);
+    lv_textarea_set_max_length(s_set_voice_ta, sizeof(s_cfg.voice_name) - 1);
+    lv_obj_add_event_cb(s_set_voice_ta, [](lv_event_t*) { set_settings_focus(s_set_voice_ta); }, LV_EVENT_CLICKED, nullptr);
 
     // Thinking Level selector (1-tap pill row)
     lv_obj_t* lv_t = lv_label_create(col_r);

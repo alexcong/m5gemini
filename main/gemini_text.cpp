@@ -447,6 +447,22 @@ static std::string build_request_body(const TextRequestJob& job)
         }
     }
 
+    // Disable configurable safety filters across all active Gemini harm categories
+    // (HARM_CATEGORY_CIVIC_INTEGRITY is deprecated and omitted to avoid HTTP 400 rejections)
+    static const char* kHarmCategories[] = {
+        "HARM_CATEGORY_HARASSMENT",
+        "HARM_CATEGORY_HATE_SPEECH",
+        "HARM_CATEGORY_SEXUALLY_EXPLICIT",
+        "HARM_CATEGORY_DANGEROUS_CONTENT",
+    };
+    cJSON* safety = cJSON_AddArrayToObject(root, "safetySettings");
+    for (const char* cat : kHarmCategories) {
+        cJSON* item = cJSON_CreateObject();
+        cJSON_AddStringToObject(item, "category", cat);
+        cJSON_AddStringToObject(item, "threshold", "OFF");
+        cJSON_AddItemToArray(safety, item);
+    }
+
     cJSON* gen_cfg = cJSON_AddObjectToObject(root, "generationConfig");
     if (!job.thinking_level.empty()) {
         cJSON* think_cfg = cJSON_AddObjectToObject(gen_cfg, "thinkingConfig");

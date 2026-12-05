@@ -24,7 +24,7 @@ typedef struct {
     char wifi_ssid[64];
     char wifi_pass[64];
     char api_key[128];
-    char voice_name[24];
+    char voice_name[64];
     char thinking_level[16];
     char system_instruction[512];  // Optional; empty = none
     uint8_t volume;                // 0..100

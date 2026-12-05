@@ -3,6 +3,7 @@
 
 #include <string>
 #include <string.h>
+#include <strings.h>
 #include <stdio.h>
 #include "esp_log.h"
 #include "esp_crt_bundle.h"
@@ -37,7 +38,10 @@ static uint8_t* s_pcm_dec_buf = nullptr;
 
 static std::string s_voice_name = "Puck";
 static std::string s_system_instruction;
+static std::string s_clean_api_key;
 static volatile bool s_enable_google_search = true;
+static volatile bool s_include_safety_settings = true;
+static volatile bool s_retry_without_safety = false;
 static volatile gemini_live_state_t s_state = GEMINI_LIVE_STATE_IDLE;
 static volatile bool s_running = false;
 static volatile bool s_setup_complete = false;
@@ -49,7 +53,8 @@ static volatile bool s_model_turn_active = false;
 static volatile bool s_suppress_turn_audio = false;
 static volatile bool s_cleanup_scheduled = false;
 
-static void stop_locked(bool keep_error_state);
+static void stop_locked(bool keep_error_state, bool keep_retry_key = false);
+static esp_err_t start_ws_locked(void);
 
 static std::string trim_whitespace(const char* s)
 {
@@ -59,6 +64,14 @@ static std::string trim_whitespace(const char* s)
     if (start == std::string::npos) return "";
     size_t end = out.find_last_not_of(" \t\r\n");
     return out.substr(start, end - start + 1);
+}
+
+static bool mentions_voice(const std::string& text)
+{
+    if (text.empty()) return false;
+    return strcasestr(text.c_str(), "voice") != nullptr ||
+           strcasestr(text.c_str(), "speech_config") != nullptr ||
+           strcasestr(text.c_str(), "speechConfig") != nullptr;
 }
 
 static void notify(gemini_live_evt_type_t evt, gemini_live_state_t st, const char* text)
@@ -75,9 +88,16 @@ static void live_cleanup_worker(void* arg)
     if (s_lifecycle_mutex) {
         xSemaphoreTake(s_lifecycle_mutex, portMAX_DELAY);
         s_cleanup_scheduled = false;
-        // Only tear down if no new session has started in the meantime
-        if (!s_running && s_ws != nullptr) {
-            stop_locked(true);
+        if (s_retry_without_safety && !s_running) {
+            s_retry_without_safety = false;
+            stop_locked(true, true);
+            if (!s_clean_api_key.empty()) {
+                ESP_LOGW(TAG, "Retrying Gemini 4 Live setup without safetySettings");
+                (void)start_ws_locked();
+            }
+        } else if (!s_running && s_ws != nullptr) {
+            // Only tear down if no new session has started in the meantime
+            stop_locked(true, false);
         }
         xSemaphoreGive(s_lifecycle_mutex);
     }
@@ -88,7 +108,7 @@ static void schedule_async_cleanup(void)
 {
     if (s_cleanup_scheduled) return;
     s_cleanup_scheduled = true;
-    if (xTaskCreatePinnedToCore(live_cleanup_worker, "live_clean", 4096, nullptr, 5, nullptr, 0) != pdPASS) {
+    if (xTaskCreatePinnedToCore(live_cleanup_worker, "live_clean", 6144, nullptr, 5, nullptr, 0) != pdPASS) {
         s_cleanup_scheduled = false;
     }
 }
@@ -129,6 +149,24 @@ static void send_setup_message(void)
         cJSON_AddItemToArray(sys_parts, sys_part);
     }
 
+    // Disable configurable safety filters across all active Gemini harm categories
+    // (HARM_CATEGORY_CIVIC_INTEGRITY is deprecated and omitted to avoid 400/1007 rejections)
+    if (s_include_safety_settings) {
+        static const char* kHarmCategories[] = {
+            "HARM_CATEGORY_HARASSMENT",
+            "HARM_CATEGORY_HATE_SPEECH",
+            "HARM_CATEGORY_SEXUALLY_EXPLICIT",
+            "HARM_CATEGORY_DANGEROUS_CONTENT",
+        };
+        cJSON* safety = cJSON_AddArrayToObject(setup, "safetySettings");
+        for (const char* cat : kHarmCategories) {
+            cJSON* item = cJSON_CreateObject();
+            cJSON_AddStringToObject(item, "category", cat);
+            cJSON_AddStringToObject(item, "threshold", "OFF");
+            cJSON_AddItemToArray(safety, item);
+        }
+    }
+
     // Google Search grounding (supported by gemini-4-live; urlContext/codeExecution are text-only)
     if (s_enable_google_search) {
         cJSON* tools = cJSON_AddArrayToObject(setup, "tools");
@@ -142,9 +180,10 @@ static void send_setup_message(void)
 
     char* payload = cJSON_PrintUnformatted(root);
     if (payload) {
-        ESP_LOGI(TAG, "Sending Gemini 4 Live setup (voice=%s, search=%d, sys_inst=%s)",
+        ESP_LOGI(TAG, "Sending Gemini 4 Live setup (voice='%s', search=%d, sys_inst_len=%u, safety=%s)",
                  s_voice_name.c_str(), s_enable_google_search,
-                 s_system_instruction.empty() ? "none" : "custom");
+                 static_cast<unsigned>(s_system_instruction.size()),
+                 s_include_safety_settings ? "OFF" : "default");
         ws_send_json(payload, strlen(payload));
         cJSON_free(payload);
     }
@@ -342,6 +381,24 @@ static void handle_server_json(const char* json, size_t len)
             }
         }
 
+        cJSON* tcr = cJSON_GetObjectItem(sc, "turnCompleteReason");
+        if (cJSON_IsString(tcr) && tcr->valuestring && tcr->valuestring[0] &&
+            strcmp(tcr->valuestring, "TURN_COMPLETE_REASON_UNSPECIFIED") != 0 &&
+            strcmp(tcr->valuestring, "NEED_MORE_INPUT") != 0) {
+            const char* r = tcr->valuestring;
+            ESP_LOGW(TAG, "Live turnCompleteReason: %s", r);
+            std::string note;
+            if (strcmp(r, "RESPONSE_REJECTED") == 0) {
+                note = "Response blocked by server safety filter (RESPONSE_REJECTED)";
+            } else if (strstr(r, "PROHIBITED") != nullptr || strstr(r, "SAFETY") != nullptr ||
+                       strcmp(r, "BLOCKLIST") == 0 || strcmp(r, "INPUT_OTHER") == 0) {
+                note = std::string("Blocked by server safety filter (") + r + ")";
+            } else {
+                note = std::string("Server turn reason: ") + r;
+            }
+            notify(GEMINI_LIVE_EVT_NOTICE, s_state, note.c_str());
+        }
+
         cJSON* turn_complete = cJSON_GetObjectItem(sc, "turnComplete");
         if (cJSON_IsBool(turn_complete) && cJSON_IsTrue(turn_complete)) {
             s_model_turn_active = false;
@@ -349,6 +406,45 @@ static void handle_server_json(const char* json, size_t len)
             notify(GEMINI_LIVE_EVT_TURN_COMPLETE,
                    audio_manager_is_playing() ? GEMINI_LIVE_STATE_SPEAKING : GEMINI_LIVE_STATE_LISTENING, "");
         }
+    }
+
+    // Server-side API error payload
+    cJSON* err_obj = cJSON_GetObjectItem(root, "error");
+    if (cJSON_IsObject(err_obj)) {
+        cJSON* emsg = cJSON_GetObjectItem(err_obj, "message");
+        cJSON* ecode = cJSON_GetObjectItem(err_obj, "code");
+        std::string raw_msg = (cJSON_IsString(emsg) && emsg->valuestring && emsg->valuestring[0])
+                                  ? emsg->valuestring
+                                  : "Unknown server error";
+        std::string err_text;
+        if (!s_setup_complete) {
+            if (mentions_voice(raw_msg)) {
+                err_text = "Voice '" + s_voice_name + "' unavailable";
+            } else {
+                err_text = "Live setup error";
+            }
+            if (cJSON_IsNumber(ecode)) {
+                err_text += " (" + std::to_string(ecode->valueint) + ")";
+            }
+            err_text += ": " + raw_msg;
+        } else {
+            err_text = "Live API error";
+            if (cJSON_IsNumber(ecode)) {
+                err_text += " (" + std::to_string(ecode->valueint) + ")";
+            }
+            err_text += ": " + raw_msg;
+        }
+        ESP_LOGE(TAG, "%s", err_text.c_str());
+        if (s_running) {
+            s_running = false;
+            s_setup_complete = false;
+            s_model_turn_active = false;
+            s_suppress_turn_audio = false;
+            notify(GEMINI_LIVE_EVT_ERROR, GEMINI_LIVE_STATE_ERROR, err_text.c_str());
+            schedule_async_cleanup();
+        }
+        cJSON_Delete(root);
+        return;
     }
 
     // goAway: surface server deadline and allow active turn to finish until server closes the socket
@@ -384,12 +480,14 @@ static void ws_event_handler(void* arg, esp_event_base_t base, int32_t event_id,
             break;
 
         case WEBSOCKET_EVENT_DATA: {
-            if (!s_running || !data || !data->data_ptr || data->data_len <= 0) break;
+            if (!s_running || !data) break;
 
             bool is_start_frame = (data->op_code == 0x01 || data->op_code == 0x02);
             bool is_cont_frame  = (data->op_code == 0x00);
 
             if (is_start_frame || is_cont_frame) {
+                if (!data->data_ptr || data->data_len <= 0) break;
+
                 // Only reset accumulator at the start of a NEW message (not continuation frames)
                 if (is_start_frame && data->payload_offset == 0) {
                     s_rx_len = 0;
@@ -421,26 +519,53 @@ static void ws_event_handler(void* arg, esp_event_base_t base, int32_t event_id,
             } else if (data->op_code == 0x08) {
                 uint16_t code = 0;
                 std::string reason;
-                if (data->data_len >= 2) {
+                if (data->data_ptr && data->data_len >= 2) {
                     code = (static_cast<uint8_t>(data->data_ptr[0]) << 8) | static_cast<uint8_t>(data->data_ptr[1]);
                     if (data->data_len > 2) {
                         reason.assign(data->data_ptr + 2, data->data_len - 2);
                     }
                 }
-                ESP_LOGW(TAG, "WS Close frame: code=%u reason='%s'", code, reason.c_str());
+                ESP_LOGW(TAG, "WS Close frame: code=%u setup_done=%d reason='%s'",
+                         code, s_setup_complete ? 1 : 0, reason.c_str());
                 if (s_running) {
+                    bool was_setup_complete = s_setup_complete;
                     s_running = false;
                     s_setup_complete = false;
                     s_model_turn_active = false;
                     s_suppress_turn_audio = false;
-                    if (code == 1000) {
+
+                    // If the server explicitly rejects the safetySettings field during setup,
+                    // retry once without safetySettings so Live Voice still connects cleanly.
+                    if (!was_setup_complete && s_include_safety_settings && code == 1007 &&
+                        (reason.find("safetySettings") != std::string::npos ||
+                         reason.find("safety_settings") != std::string::npos)) {
+                        s_include_safety_settings = false;
+                        s_retry_without_safety = true;
+                        notify(GEMINI_LIVE_EVT_NOTICE, GEMINI_LIVE_STATE_CONNECTING,
+                               "Live API rejected safetySettings; reconnecting with server default safety...");
+                        schedule_async_cleanup();
+                        break;
+                    }
+
+                    if (!was_setup_complete) {
+                        std::string msg;
+                        if (!reason.empty()) {
+                            if (mentions_voice(reason)) {
+                                msg = "Voice '" + s_voice_name + "' unavailable (" + std::to_string(code) + "): " + reason;
+                            } else {
+                                msg = "Live setup error (" + std::to_string(code) + "): " + reason;
+                            }
+                        } else {
+                            msg = "Live setup failed (" + std::to_string(code) + "): connection closed before ready";
+                        }
+                        notify(GEMINI_LIVE_EVT_ERROR, GEMINI_LIVE_STATE_ERROR, msg.c_str());
+                    } else if (code == 1000) {
                         notify(GEMINI_LIVE_EVT_NOTICE, GEMINI_LIVE_STATE_IDLE,
                                reason.empty() ? "Live session closed normally." : reason.c_str());
                     } else {
-                        char msg[160];
-                        snprintf(msg, sizeof(msg), "Disconnected (%u): %s", code,
-                                 reason.empty() ? "Connection closed" : reason.c_str());
-                        notify(GEMINI_LIVE_EVT_ERROR, GEMINI_LIVE_STATE_ERROR, msg);
+                        std::string msg = "Disconnected (" + std::to_string(code) + "): " +
+                                          (reason.empty() ? "Connection closed" : reason);
+                        notify(GEMINI_LIVE_EVT_ERROR, GEMINI_LIVE_STATE_ERROR, msg.c_str());
                     }
                     schedule_async_cleanup();
                 }
@@ -461,15 +586,22 @@ static void ws_event_handler(void* arg, esp_event_base_t base, int32_t event_id,
             }
             break;
 
+        case WEBSOCKET_EVENT_CLOSED:
         case WEBSOCKET_EVENT_DISCONNECTED:
-            ESP_LOGI(TAG, "WebSocket disconnected");
+            ESP_LOGI(TAG, "WebSocket %s", event_id == WEBSOCKET_EVENT_CLOSED ? "closed" : "disconnected");
             if (s_running) {
+                bool was_setup_complete = s_setup_complete;
                 s_running = false;
                 s_setup_complete = false;
                 s_model_turn_active = false;
                 s_suppress_turn_audio = false;
-                audio_manager_play_chime(false);
-                notify(GEMINI_LIVE_EVT_STATE, GEMINI_LIVE_STATE_IDLE, "Disconnected");
+                if (!was_setup_complete) {
+                    notify(GEMINI_LIVE_EVT_ERROR, GEMINI_LIVE_STATE_ERROR,
+                           "Live connection closed before setup completed");
+                } else {
+                    audio_manager_play_chime(false);
+                    notify(GEMINI_LIVE_EVT_STATE, GEMINI_LIVE_STATE_IDLE, "Disconnected");
+                }
                 schedule_async_cleanup();
             }
             break;
@@ -479,13 +611,17 @@ static void ws_event_handler(void* arg, esp_event_base_t base, int32_t event_id,
     }
 }
 
-static void stop_locked(bool keep_error_state)
+static void stop_locked(bool keep_error_state, bool keep_retry_key)
 {
     bool was_running = s_running;
     s_running = false;
     s_setup_complete = false;
     s_model_turn_active = false;
     s_suppress_turn_audio = false;
+    if (!keep_retry_key) {
+        s_retry_without_safety = false;
+        s_clean_api_key.clear();
+    }
     if (!keep_error_state) {
         audio_manager_clear_playback();
     }
@@ -513,9 +649,60 @@ static void stop_locked(bool keep_error_state)
     if (was_running) {
         audio_manager_play_chime(false);
     }
-    if (!keep_error_state || s_state != GEMINI_LIVE_STATE_ERROR) {
+    if (!keep_retry_key && (!keep_error_state || s_state != GEMINI_LIVE_STATE_ERROR)) {
         notify(GEMINI_LIVE_EVT_STATE, GEMINI_LIVE_STATE_IDLE, "Ready");
     }
+}
+
+static esp_err_t start_ws_locked(void)
+{
+    s_model_turn_active   = false;
+    s_suppress_turn_audio = false;
+    s_setup_complete      = false;
+    s_running             = true;
+    s_rx_len              = 0;
+    s_rx_in_msg           = false;
+    s_rx_overflow         = false;
+
+    // Pass API key via handshake header rather than query string so URI error logs cannot leak it
+    static const char* kLiveUri =
+        "wss://generativelanguage.googleapis.com/ws/"
+        "google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent";
+    std::string headers = std::string("x-goog-api-key: ") + s_clean_api_key + "\r\n";
+
+    esp_websocket_client_config_t ws_cfg = {};
+    ws_cfg.uri                    = kLiveUri;
+    ws_cfg.headers                = headers.c_str();
+    ws_cfg.crt_bundle_attach      = esp_crt_bundle_attach;
+    ws_cfg.buffer_size            = 32768;
+    ws_cfg.task_stack             = 16384;
+    ws_cfg.task_prio              = 6;
+    ws_cfg.network_timeout_ms     = 15000;
+    ws_cfg.disable_auto_reconnect = true;
+
+    esp_websocket_client_handle_t ws = esp_websocket_client_init(&ws_cfg);
+    if (!ws) {
+        s_running = false;
+        s_clean_api_key.clear();
+        notify(GEMINI_LIVE_EVT_ERROR, GEMINI_LIVE_STATE_ERROR, "Failed to init WebSocket");
+        return ESP_FAIL;
+    }
+
+    xSemaphoreTake(s_tx_mutex, portMAX_DELAY);
+    s_ws = ws;
+    xSemaphoreGive(s_tx_mutex);
+
+    esp_websocket_register_events(ws, WEBSOCKET_EVENT_ANY, ws_event_handler, nullptr);
+    notify(GEMINI_LIVE_EVT_STATE, GEMINI_LIVE_STATE_CONNECTING, "Connecting to Gemini 4 Live...");
+
+    esp_err_t err = esp_websocket_client_start(ws);
+    if (err != ESP_OK) {
+        stop_locked(false, false);
+        notify(GEMINI_LIVE_EVT_ERROR, GEMINI_LIVE_STATE_ERROR, "Failed to start WebSocket");
+        return err;
+    }
+
+    return ESP_OK;
 }
 
 esp_err_t gemini_live_init(gemini_live_cb_t cb, void* user_data)
@@ -546,8 +733,8 @@ esp_err_t gemini_live_start(const char* api_key,
     if (!s_lifecycle_mutex) return ESP_ERR_INVALID_STATE;
     xSemaphoreTake(s_lifecycle_mutex, portMAX_DELAY);
 
-    if (s_running || s_ws != nullptr) {
-        stop_locked(false);
+    if (s_running || s_retry_without_safety || s_ws != nullptr) {
+        stop_locked(false, false);
     }
     if (!api_key || !api_key[0]) {
         notify(GEMINI_LIVE_EVT_ERROR, GEMINI_LIVE_STATE_ERROR, "Missing Gemini API key");
@@ -555,20 +742,16 @@ esp_err_t gemini_live_start(const char* api_key,
         return ESP_ERR_INVALID_ARG;
     }
 
-    s_voice_name           = (voice_name && voice_name[0]) ? voice_name : "Puck";
-    s_system_instruction   = trim_whitespace(system_instruction);
-    s_enable_google_search = enable_google_search;
-    s_echo_mode            = echo_mode;
+    std::string trimmed_voice = trim_whitespace(voice_name);
+    s_voice_name              = trimmed_voice.empty() ? "Puck" : trimmed_voice;
+    s_system_instruction      = trim_whitespace(system_instruction);
+    s_enable_google_search    = enable_google_search;
+    s_echo_mode               = echo_mode;
+    s_include_safety_settings = true;
+    s_retry_without_safety    = false;
     s_muted      = false;
     s_ptt_active = false;
     s_ptt_send_tail_silence = false;
-    s_model_turn_active     = false;
-    s_suppress_turn_audio   = false;
-    s_setup_complete = false;
-    s_running    = true;
-    s_rx_len     = 0;
-    s_rx_in_msg  = false;
-    s_rx_overflow = false;
 
     // Strip CR/LF/control characters so API key cannot inject extra HTTP handshake headers
     std::string clean_key;
@@ -577,53 +760,15 @@ esp_err_t gemini_live_start(const char* api_key,
         if (c >= 0x21 && c <= 0x7E) clean_key.push_back(static_cast<char>(c));
     }
     if (clean_key.empty()) {
-        s_running = false;
         notify(GEMINI_LIVE_EVT_ERROR, GEMINI_LIVE_STATE_ERROR, "Invalid Gemini API key");
         xSemaphoreGive(s_lifecycle_mutex);
         return ESP_ERR_INVALID_ARG;
     }
+    s_clean_api_key = std::move(clean_key);
 
-    // Pass API key via handshake header rather than query string so URI error logs cannot leak it
-    static const char* kLiveUri =
-        "wss://generativelanguage.googleapis.com/ws/"
-        "google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent";
-    std::string headers = std::string("x-goog-api-key: ") + clean_key + "\r\n";
-
-    esp_websocket_client_config_t ws_cfg = {};
-    ws_cfg.uri                    = kLiveUri;
-    ws_cfg.headers                = headers.c_str();
-    ws_cfg.crt_bundle_attach      = esp_crt_bundle_attach;
-    ws_cfg.buffer_size            = 32768;
-    ws_cfg.task_stack             = 16384;
-    ws_cfg.task_prio              = 6;
-    ws_cfg.network_timeout_ms     = 15000;
-    ws_cfg.disable_auto_reconnect = true;
-
-    esp_websocket_client_handle_t ws = esp_websocket_client_init(&ws_cfg);
-    if (!ws) {
-        s_running = false;
-        notify(GEMINI_LIVE_EVT_ERROR, GEMINI_LIVE_STATE_ERROR, "Failed to init WebSocket");
-        xSemaphoreGive(s_lifecycle_mutex);
-        return ESP_FAIL;
-    }
-
-    xSemaphoreTake(s_tx_mutex, portMAX_DELAY);
-    s_ws = ws;
-    xSemaphoreGive(s_tx_mutex);
-
-    esp_websocket_register_events(ws, WEBSOCKET_EVENT_ANY, ws_event_handler, nullptr);
-    notify(GEMINI_LIVE_EVT_STATE, GEMINI_LIVE_STATE_CONNECTING, "Connecting to Gemini 4 Live...");
-
-    esp_err_t err = esp_websocket_client_start(ws);
-    if (err != ESP_OK) {
-        stop_locked(false);
-        notify(GEMINI_LIVE_EVT_ERROR, GEMINI_LIVE_STATE_ERROR, "Failed to start WebSocket");
-        xSemaphoreGive(s_lifecycle_mutex);
-        return err;
-    }
-
+    esp_err_t err = start_ws_locked();
     xSemaphoreGive(s_lifecycle_mutex);
-    return ESP_OK;
+    return err;
 }
 
 void gemini_live_stop(void)
@@ -636,7 +781,7 @@ void gemini_live_stop(void)
 
 bool gemini_live_is_running(void)
 {
-    return s_running;
+    return s_running || s_retry_without_safety;
 }
 
 bool gemini_live_get_active_google_search(void)
